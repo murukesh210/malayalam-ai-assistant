@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -399,6 +400,7 @@ private fun AddEditDialogueSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .imePadding()
             .navigationBarsPadding()
             .padding(horizontal = 18.dp, vertical = 6.dp),
@@ -470,7 +472,56 @@ private fun AddEditDialogueSheetContent(
             Text(text = draft.statusNote, color = GeminiMint, fontSize = 11.sp)
         }
 
-        // 3. Dialogue Name + Situations + Trigger Apps
+        // 3. Quick-Pick Event / Tone Category Chips + Dialogue Name + Situations
+        Text(
+            text = "Category / Event Type:",
+            color = GeminiTextSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val quickCategories = listOf(
+                "custom" to ("Custom" to ""),
+                "gpay_received" to ("GPay Received" to "paid you, received ₹, money credited, GPay credit"),
+                "gpay_paid" to ("GPay Paid" to "you paid, paid ₹, money debited, GPay paid"),
+                "message_tone" to ("Message Tone" to "Default notification tone for ordinary messages"),
+                "whatsapp_tone" to ("WhatsApp Tone" to "Default notification tone for WhatsApp messages"),
+                "battery_low_20" to ("Battery < 20%" to "Battery low below 20%"),
+                "battery_critical_10" to ("Battery < 10%" to "Battery critical below 10%"),
+                "battery_full_100" to ("Battery 100%" to "Battery 100% full charged"),
+                "charger_connected" to ("Charger" to "Charger plugged in"),
+                "group_left" to ("Group Left" to "Someone left or removed from WhatsApp/Telegram group"),
+                "missed_call" to ("Missed Call" to "Missed phone call"),
+                "delivery_alert" to ("Delivery" to "Swiggy, Zomato, Flipkart, Amazon delivery arriving")
+            )
+            quickCategories.forEach { (catId, labelAndHint) ->
+                val (label, defaultSit) = labelAndHint
+                val isSelected = draft.category.equals(catId, ignoreCase = true)
+                FilterChip(
+                    selected = isSelected,
+                    onClick = {
+                        onUpdate { cur ->
+                            cur.copy(
+                                category = catId,
+                                situationsCsv = if (cur.situationsCsv.isBlank() && defaultSit.isNotBlank()) {
+                                    defaultSit
+                                } else {
+                                    cur.situationsCsv
+                                }
+                            )
+                        }
+                    },
+                    label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                )
+            }
+        }
+
         OutlinedTextField(
             value = draft.title,
             onValueChange = { v -> onUpdate { it.copy(title = v) } },

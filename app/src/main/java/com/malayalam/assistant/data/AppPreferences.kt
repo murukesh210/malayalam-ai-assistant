@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -46,6 +47,17 @@ data class UserSettings(
     val continuousLiveMode: Boolean = true,
     val backgroundModeActive: Boolean = false,
     val activePackId: String = VoicePack.DEFAULT_PACK_ID,
+    // UPI Payment Tones, Default Message Tone Fallback & Battery/Device Alerts
+    val upiPaymentTonesEnabled: Boolean = true,
+    val ordinaryMessageFallbackMode: String = FALLBACK_PACK_TONE,
+    val batteryLowAlertEnabled: Boolean = true,
+    val batteryLowThresholdPct: Int = 20,
+    val batteryCriticalAlertEnabled: Boolean = true,
+    val batteryFullAlertEnabled: Boolean = true,
+    val chargerAlertsEnabled: Boolean = true,
+    val earphonesAlertEnabled: Boolean = true,
+    val missedCallDeliveryAlertsEnabled: Boolean = true,
+    val aiSpokenDeviceAlertsEnabled: Boolean = false,
     // Direct SSL IMAP Gmail Watcher (Android Go / 2 GB RAM)
     val gmailWatcherEnabled: Boolean = false,
     val gmailAddress: String = "",
@@ -60,7 +72,28 @@ data class UserSettings(
         get() = geminiApiKeyEncrypted.isNotBlank()
 
     companion object {
+        const val FALLBACK_PACK_TONE = "pack_tone"
+        const val FALLBACK_AI_TTS = "ai_tts"
+        const val FALLBACK_SILENT = "silent"
+
         val AVAILABLE_GEMINI_VOICES = listOf("Kore", "Puck", "Aoede", "Zephyr", "Fenrir", "Charon")
+
+        val EXTENDED_UPI_DIALER_DELIVERY_PACKAGES = setOf(
+            "com.google.android.apps.nbu.paisa.user", // Google Pay India
+            "com.phonepe.app",                        // PhonePe
+            "net.one97.paytm",                        // Paytm
+            "in.org.npci.upiapp",                     // BHIM
+            "in.amazon.mShop.android.shopping",       // Amazon / Amazon Pay
+            "com.dreamplug.androidapp",               // CRED
+            "money.super.payments",                   // Super.Money
+            "in.swiggy.android",                      // Swiggy
+            "com.application.zomato",                 // Zomato
+            "com.flipkart.android",                   // Flipkart
+            "com.google.android.dialer",              // Google Phone
+            "com.android.server.telecom",             // System Telecom
+            "com.samsung.android.incallui",           // Samsung Dialer
+            "com.truecaller"                          // Truecaller
+        )
 
         val DEFAULT_WATCHED_PACKAGES = setOf(
             "com.whatsapp",
@@ -70,11 +103,8 @@ data class UserSettings(
             "com.samsung.android.messaging",
             "com.google.android.gm",
             "org.telegram.messenger",
-            "com.instagram.android",
-            "com.google.android.apps.nbu.paisa.user",
-            "com.phonepe.app",
-            "net.one97.paytm"
-        )
+            "com.instagram.android"
+        ) + EXTENDED_UPI_DIALER_DELIVERY_PACKAGES
     }
 }
 
@@ -102,6 +132,17 @@ class AppPreferences(private val context: Context) {
         val CONTINUOUS_LIVE_MODE = booleanPreferencesKey("continuous_live_mode")
         val BACKGROUND_MODE_ACTIVE = booleanPreferencesKey("background_mode_active")
         val ACTIVE_PACK_ID = stringPreferencesKey("active_pack_id")
+        val UPI_TONES_ENABLED = booleanPreferencesKey("upi_payment_tones_enabled")
+        val ORDINARY_MSG_FALLBACK = stringPreferencesKey("ordinary_message_fallback_mode")
+        val BATTERY_LOW_ALERT = booleanPreferencesKey("battery_low_alert_enabled")
+        val BATTERY_LOW_PCT = intPreferencesKey("battery_low_threshold_pct")
+        val BATTERY_CRITICAL_ALERT = booleanPreferencesKey("battery_critical_alert_enabled")
+        val BATTERY_FULL_ALERT = booleanPreferencesKey("battery_full_alert_enabled")
+        val CHARGER_ALERTS = booleanPreferencesKey("charger_alerts_enabled")
+        val EARPHONES_ALERT = booleanPreferencesKey("earphones_alert_enabled")
+        val MISSED_DELIVERY_ALERTS = booleanPreferencesKey("missed_call_delivery_alerts_enabled")
+        val AI_SPOKEN_DEVICE_ALERTS = booleanPreferencesKey("ai_spoken_device_alerts_enabled")
+        val MIGRATED_V2_WATCHED_PKGS = booleanPreferencesKey("migrated_v2_watched_pkgs")
         val GMAIL_WATCHER_ENABLED = booleanPreferencesKey("gmail_watcher_enabled")
         val GMAIL_ADDRESS = stringPreferencesKey("gmail_address")
         val GMAIL_ENC_APP_PASSWORD = stringPreferencesKey("gmail_enc_app_password")
@@ -150,6 +191,16 @@ class AppPreferences(private val context: Context) {
             continuousLiveMode = prefs[Keys.CONTINUOUS_LIVE_MODE] ?: true,
             backgroundModeActive = prefs[Keys.BACKGROUND_MODE_ACTIVE] ?: false,
             activePackId = prefs[Keys.ACTIVE_PACK_ID] ?: VoicePack.DEFAULT_PACK_ID,
+            upiPaymentTonesEnabled = prefs[Keys.UPI_TONES_ENABLED] ?: true,
+            ordinaryMessageFallbackMode = prefs[Keys.ORDINARY_MSG_FALLBACK] ?: UserSettings.FALLBACK_PACK_TONE,
+            batteryLowAlertEnabled = prefs[Keys.BATTERY_LOW_ALERT] ?: true,
+            batteryLowThresholdPct = (prefs[Keys.BATTERY_LOW_PCT] ?: 20).coerceIn(10, 30),
+            batteryCriticalAlertEnabled = prefs[Keys.BATTERY_CRITICAL_ALERT] ?: true,
+            batteryFullAlertEnabled = prefs[Keys.BATTERY_FULL_ALERT] ?: true,
+            chargerAlertsEnabled = prefs[Keys.CHARGER_ALERTS] ?: true,
+            earphonesAlertEnabled = prefs[Keys.EARPHONES_ALERT] ?: true,
+            missedCallDeliveryAlertsEnabled = prefs[Keys.MISSED_DELIVERY_ALERTS] ?: true,
+            aiSpokenDeviceAlertsEnabled = prefs[Keys.AI_SPOKEN_DEVICE_ALERTS] ?: false,
             gmailWatcherEnabled = prefs[Keys.GMAIL_WATCHER_ENABLED] ?: false,
             gmailAddress = prefs[Keys.GMAIL_ADDRESS] ?: "",
             gmailEncryptedAppPassword = prefs[Keys.GMAIL_ENC_APP_PASSWORD] ?: "",
@@ -159,8 +210,17 @@ class AppPreferences(private val context: Context) {
     }
 
     init {
-        // Eagerly prime cachedAssistantEnabled from DataStore on startup/boot so background listeners know immediately
+        // Eagerly prime cachedAssistantEnabled & one-time upgrade watched packages with new UPI/Delivery/Dialer apps
         prefScope.launch {
+            runCatching {
+                context.dataStore.edit { prefs ->
+                    if (prefs[Keys.MIGRATED_V2_WATCHED_PKGS] != true) {
+                        val existing = prefs[Keys.WATCHED_PACKAGES] ?: UserSettings.DEFAULT_WATCHED_PACKAGES
+                        prefs[Keys.WATCHED_PACKAGES] = existing + UserSettings.EXTENDED_UPI_DIALER_DELIVERY_PACKAGES
+                        prefs[Keys.MIGRATED_V2_WATCHED_PKGS] = true
+                    }
+                }
+            }
             runCatching {
                 context.dataStore.data.collect { prefs ->
                     val enabled = prefs[Keys.IS_ASSISTANT_ENABLED] ?: true
@@ -220,6 +280,46 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setActivePackId(packId: String) {
         context.dataStore.edit { it[Keys.ACTIVE_PACK_ID] = packId }
+    }
+
+    suspend fun setUpiPaymentTonesEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.UPI_TONES_ENABLED] = enabled }
+    }
+
+    suspend fun setOrdinaryMessageFallbackMode(mode: String) {
+        context.dataStore.edit { it[Keys.ORDINARY_MSG_FALLBACK] = mode }
+    }
+
+    suspend fun setBatteryLowAlertEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BATTERY_LOW_ALERT] = enabled }
+    }
+
+    suspend fun setBatteryLowThresholdPct(pct: Int) {
+        context.dataStore.edit { it[Keys.BATTERY_LOW_PCT] = pct.coerceIn(10, 30) }
+    }
+
+    suspend fun setBatteryCriticalAlertEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BATTERY_CRITICAL_ALERT] = enabled }
+    }
+
+    suspend fun setBatteryFullAlertEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BATTERY_FULL_ALERT] = enabled }
+    }
+
+    suspend fun setChargerAlertsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.CHARGER_ALERTS] = enabled }
+    }
+
+    suspend fun setEarphonesAlertEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EARPHONES_ALERT] = enabled }
+    }
+
+    suspend fun setMissedCallDeliveryAlertsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.MISSED_DELIVERY_ALERTS] = enabled }
+    }
+
+    suspend fun setAiSpokenDeviceAlertsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AI_SPOKEN_DEVICE_ALERTS] = enabled }
     }
 
     suspend fun setSpeakAfterDialogueClip(enabled: Boolean) {

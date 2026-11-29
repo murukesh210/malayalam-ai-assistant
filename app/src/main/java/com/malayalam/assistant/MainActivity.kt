@@ -166,6 +166,7 @@ class MainActivity : ComponentActivity() {
                 val liveMonitorLogs by viewModel.liveMonitorLogs.collectAsState()
                 val diagnosticLogs by viewModel.diagnosticLogs.collectAsState()
                 val whatsappSimStatus by viewModel.whatsappSimStatus.collectAsState()
+                val deviceAlertTestStatus by viewModel.deviceAlertTestStatus.collectAsState()
                 val gmailTestResult by viewModel.gmailTestResult.collectAsState()
                 val modelStates by viewModel.modelStates.collectAsState()
 
@@ -563,9 +564,22 @@ class MainActivity : ComponentActivity() {
                             liveMonitorLogs = liveMonitorLogs,
                             diagnosticLogs = diagnosticLogs,
                             whatsappSimStatus = whatsappSimStatus,
+                            deviceAlertTestStatus = deviceAlertTestStatus,
                             gmailTestResult = gmailTestResult,
                             onBack = { destination = AppDestination.HOME_ORB },
                             onRequestBatteryOptimizationExemption = ::requestBatteryOptimizationExemption,
+                            onSetUpiPaymentTones = viewModel::setUpiPaymentTonesEnabled,
+                            onSetOrdinaryMsgFallback = viewModel::setOrdinaryMessageFallbackMode,
+                            onSetBatteryLowAlert = viewModel::setBatteryLowAlertEnabled,
+                            onSetBatteryLowPct = viewModel::setBatteryLowThresholdPct,
+                            onSetBatteryCriticalAlert = viewModel::setBatteryCriticalAlertEnabled,
+                            onSetBatteryFullAlert = viewModel::setBatteryFullAlertEnabled,
+                            onSetChargerAlerts = viewModel::setChargerAlertsEnabled,
+                            onSetEarphonesAlert = viewModel::setEarphonesAlertEnabled,
+                            onSetMissedDeliveryAlerts = viewModel::setMissedCallDeliveryAlertsEnabled,
+                            onSetAiSpokenDeviceAlerts = viewModel::setAiSpokenDeviceAlertsEnabled,
+                            onTestGpayCredit = viewModel::testGpayCreditTone,
+                            onTestBattery20 = viewModel::testBattery20Alert,
                             onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
                             onTestGeminiApiKey = viewModel::testGeminiApiKey,
                             onSelectGeminiVoice = viewModel::setGeminiVoiceName,

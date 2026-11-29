@@ -12,6 +12,8 @@ import com.malayalam.assistant.ai.EmbeddingMatcherEngine
 import com.malayalam.assistant.ai.GeminiBrainClient
 import com.malayalam.assistant.audio.TriggerDeduplicator
 import com.malayalam.assistant.data.DialogueEntry
+import com.malayalam.assistant.data.SituationCategory
+import com.malayalam.assistant.data.UserSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,15 +43,23 @@ data class ReactionOutcome(
     val apiStatus: String = "Local Fast-Path"
 )
 
+private data class FastCategoryDetection(
+    val canonicalCategory: String,
+    val semanticCooldownGroup: String? = null,
+    val label: String
+)
+
 /**
- * Cross-Lingual Two-Tier Zero-Lag Incoming Message Reactor (WhatsApp, SMS, GPay/PhonePe, Gmail):
- *  - Executes directly on `Dispatchers.IO` with a short `PARTIAL_WAKE_LOCK` (max 10s) AND `WifiLock`.
- *  - **Tier 1 (< 200 ms, Zero Network):** ONLY short-circuits on a **100% exact literal phrase match**
- *    from a dialogue's `whenToPlay` (with Unicode-safe strict opposite-polarity guards).
- *  - **Tier 2 (Universal Cross-Lingual AI):** Whenever a Gemini API key is configured and there is no
- *    100% literal match, ALWAYS sends the message to `GeminiBrainClient.analyzeNotificationFast()` so
- *    pure Malayalam (`എക്സാം പൊട്ടി`, `മാച്ച് തോറ്റു`), Manglish (`pareeksha potty`), English, Hindi,
- *    and emojis are understood by real-world meaning — NEVER dropped by a local keyword check!
+ * Unified 4-Level Incoming Message, UPI Payment, Notification Tone & System Event Reactor:
+ *  - Strictly gated at line 1 by `isAssistantEnabledNow` (Master ON/OFF switch).
+ *  - **Priority 1 (< 150 ms, Zero Cloud):** UPI Payment Tone Engine (`gpay_received`, `gpay_paid`, `money_request`
+ *    with 15s cross-source `money_in`/`money_out` deduplication), Group Activity (`group_left`),
+ *    Missed Calls (`missed_call`), Delivery (`delivery_alert`), and Exact Literal Phrase matches.
+ *  - **Priority 2 (Cross-Lingual AI):** `GeminiBrainClient.analyzeNotificationFast()` for custom Malayalam,
+ *    Manglish, slang, and English situational dialogues.
+ *  - **Priority 3 (Default Pack Notification Tones):** `whatsapp_tone`, `sms_tone`, `email_tone`, `message_tone`
+ *    for ordinary messages when no situational dialogue matched.
+ *  - **Priority 4 (Ordinary Message Policy):** Play Pack Tone vs Speak AI Malayalam Reply (TTS) vs Stay Silent.
  */
 class IncomingMessageReactor(private val context: Context) {
 
@@ -70,7 +80,7 @@ class IncomingMessageReactor(private val context: Context) {
             messagePreview = message.take(80),
             actionTaken = actionTaken
         )
-        _liveMonitorLogs.value = (listOf(entry) + _liveMonitorLogs.value).take(8)
+        _liveMonitorLogs.value = (listOf(entry) + _liveMonitorLogs.value).take(10)
     }
 
     suspend fun reactToIncoming(
@@ -79,6 +89,7 @@ class IncomingMessageReactor(private val context: Context) {
         sender: String,
         messageText: String,
         appPackageHint: String? = null,
+        detectedCategoryHint: String? = null,
         bypassCooldownAndGuards: Boolean = false
     ): String? = reactToIncomingDetailed(
         source = source,
@@ -86,6 +97,7 @@ class IncomingMessageReactor(private val context: Context) {
         sender = sender,
         messageText = messageText,
         appPackageHint = appPackageHint,
+        detectedCategoryHint = detectedCategoryHint,
         bypassCooldownAndGuards = bypassCooldownAndGuards
     )?.actionTaken
 
@@ -95,15 +107,15 @@ class IncomingMessageReactor(private val context: Context) {
         sender: String,
         messageText: String,
         appPackageHint: String? = null,
+        detectedCategoryHint: String? = null,
         bypassCooldownAndGuards: Boolean = false
     ): ReactionOutcome? = withContext(Dispatchers.IO) {
         // Hard Master Power Gate: zero background reactions, clips, or TTS can ever fire while OFF
         if (!AppGraph.from(context).prefs.isAssistantEnabledNow) return@withContext null
 
         val t0 = System.currentTimeMillis()
-        // Preserve full UTF-8 Malayalam Unicode (\u0D00-\u0D7F); only collapse whitespace
         val cleanMsg = messageText.replace(Regex("\\s+"), " ").trim()
-        if (cleanMsg.length < 2) return@withContext null
+        if (cleanMsg.isBlank()) return@withContext null
 
         if (!bypassCooldownAndGuards && AudioOutputGuard.isLikelyOtp(cleanMsg)) {
             val msg = "Skipped (OTP / Code)"
@@ -144,13 +156,62 @@ class IncomingMessageReactor(private val context: Context) {
             val activePack = graph.voicePackRepository.getActivePackMeta()
             val vaultEntries = graph.voicePackRepository.activeDialogues.value
             val playableEntries = vaultEntries.filter { graph.voicePackRepository.hasPlayableAudio(it) }
+            // Situational dialogues exclude generic default notification tones so AI only evaluates real situational clips
+            val situationalPlayable = playableEntries.filterNot { it.isDefaultNotificationTone }
 
             // =========================================================================
-            // TIER 1: EXACT LITERAL PHRASE FAST-PATH ONLY (< 200 ms, Zero Network)
+            // PRIORITY 1: SPECIFIC EVENT LOCAL FAST-PATH (< 150 ms, ZERO CLOUD DELAY)
             // =========================================================================
+            val fastCategory = classifyInstantEventCategory(
+                sender = sender,
+                message = cleanMsg,
+                appPackageHint = appPackageHint,
+                detectedCategoryHint = detectedCategoryHint,
+                settings = settings
+            )
+
+            if (fastCategory != null) {
+                // Critical 15-second Cross-Source Double-Play Guard for money_in / money_out (GPay + Bank SMS!)
+                if (!bypassCooldownAndGuards && fastCategory.semanticCooldownGroup != null) {
+                    if (!TriggerDeduplicator.shouldAllowSemanticGroup(fastCategory.semanticCooldownGroup, 15_000L)) {
+                        val skipNote = "Skipped (15s Cross-Source ${fastCategory.semanticCooldownGroup} Dedupe)"
+                        recordMonitorLog(source, sender, cleanMsg, skipNote)
+                        return@withContext ReactionOutcome(
+                            actionTaken = skipNote,
+                            understoodMeaning = fastCategory.label,
+                            latencyMs = System.currentTimeMillis() - t0,
+                            apiStatus = "Cross-Source Guard"
+                        )
+                    }
+                }
+
+                val categoryClip = findClipByCategoryOrAlias(playableEntries, fastCategory.canonicalCategory)
+                if (categoryClip != null) {
+                    if (bypassCooldownAndGuards ||
+                        fastCategory.semanticCooldownGroup != null ||
+                        TriggerDeduplicator.shouldAllowAutoTrigger(sourceKey, cleanMsg, categoryClip.id)
+                    ) {
+                        val played = graph.audioPlayer.playEntry(categoryClip)
+                        if (played) {
+                            val elapsed = System.currentTimeMillis() - t0
+                            val note = "⚡ ${fastCategory.canonicalCategory} (${elapsed}ms) '${categoryClip.title}'"
+                            recordMonitorLog(source, sender, cleanMsg, note)
+                            return@withContext ReactionOutcome(
+                                actionTaken = note,
+                                understoodMeaning = fastCategory.label,
+                                matchedDialogue = categoryClip,
+                                latencyMs = elapsed,
+                                apiStatus = "Tier-1 Category Fast-Path (0ms network)"
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Exact literal phrase fast-path on situational dialogues
             val exactHit = findExactLiteralPhraseMatch(
                 message = cleanMsg,
-                playableEntries = playableEntries
+                playableEntries = situationalPlayable
             )
             if (exactHit != null) {
                 if (!bypassCooldownAndGuards &&
@@ -175,11 +236,23 @@ class IncomingMessageReactor(private val context: Context) {
             }
 
             // =========================================================================
-            // TIER 2: ALWAYS ROUTE TO CROSS-LINGUAL GEMINI BRAIN WHEN KEY IS SET
+            // PRIORITY 2: AI SEMANTIC DIALOGUE MATCH (GeminiBrainClient.analyzeNotificationFast)
             // =========================================================================
             val apiKey = graph.prefs.getDecryptedGeminiApiKey()
-            if (apiKey.isNotBlank()) {
-                val summaries = GeminiBrainClient.toVaultSummaries(playableEntries) { true }
+            var aiReplyFallback = ""
+            var aiTtsStyle = "cheerful and friendly"
+            var aiUnderstood = fastCategory?.label.orEmpty()
+            var aiStatusLabel = if (apiKey.isBlank()) "Offline (No API Key)" else "Ready"
+
+            // Skip cloud call if this is a trivial 1-word chat ("ok", "hi", "hmm", "k") AND a pack message tone is ready!
+            val defaultToneCandidate = findDefaultPackTone(playableEntries, source, appPackageHint)
+            val isTrivialOrdinaryChat = isTrivialShortChat(cleanMsg) &&
+                fastCategory == null &&
+                defaultToneCandidate != null &&
+                settings.ordinaryMessageFallbackMode == UserSettings.FALLBACK_PACK_TONE
+
+            if (apiKey.isNotBlank() && !isTrivialOrdinaryChat) {
+                val summaries = GeminiBrainClient.toVaultSummaries(situationalPlayable) { true }
                 val aiDecision = graph.geminiBrainClient.analyzeNotificationFast(
                     apiKey = apiKey,
                     sender = sender.ifBlank { source },
@@ -188,145 +261,372 @@ class IncomingMessageReactor(private val context: Context) {
                     packPersonaInstruction = activePack.personaInstruction,
                     sourceLabel = source
                 )
-                val apiStatus = graph.geminiBrainClient.lastDebugStatus.value
+                aiStatusLabel = graph.geminiBrainClient.lastDebugStatus.value
 
                 if (aiDecision != null) {
-                    val elapsed = System.currentTimeMillis() - t0
+                    aiUnderstood = aiDecision.understoodMeaning
+                    aiReplyFallback = aiDecision.replyMalayalam
+                    aiTtsStyle = aiDecision.ttsStyle
+
                     if (!aiDecision.shouldReact) {
+                        val elapsed = System.currentTimeMillis() - t0
                         val note = "Skipped (Spam / Promo)"
                         recordMonitorLog(source, sender, cleanMsg, note)
                         return@withContext ReactionOutcome(
                             actionTaken = note,
-                            understoodMeaning = aiDecision.understoodMeaning,
+                            understoodMeaning = aiUnderstood,
                             latencyMs = elapsed,
-                            apiStatus = apiStatus
+                            apiStatus = aiStatusLabel
                         )
                     }
 
                     val targetId = aiDecision.resolvedDialogueId
                     val targetDialogue = targetId?.let { id ->
-                        playableEntries.firstOrNull { it.id == id }
-                            ?: vaultEntries.firstOrNull { it.id == id }
+                        situationalPlayable.firstOrNull { it.id == id }
                     }
 
-                    val dedupId = targetDialogue?.id ?: "gemini_tts_$source"
-                    if (!bypassCooldownAndGuards &&
-                        !TriggerDeduplicator.shouldAllowAutoTrigger(sourceKey, cleanMsg, dedupId)
-                    ) {
-                        recordMonitorLog(source, sender, cleanMsg, "Skipped (60s Cooldown)")
-                        return@withContext null
-                    }
-
-                    if (targetDialogue != null && graph.voicePackRepository.hasPlayableAudio(targetDialogue)) {
+                    if (targetDialogue != null) {
+                        if (!bypassCooldownAndGuards &&
+                            !TriggerDeduplicator.shouldAllowAutoTrigger(sourceKey, cleanMsg, targetDialogue.id)
+                        ) {
+                            recordMonitorLog(source, sender, cleanMsg, "Skipped (60s Cooldown)")
+                            return@withContext null
+                        }
                         val played = graph.audioPlayer.playEntry(targetDialogue)
                         if (played) {
+                            val elapsed = System.currentTimeMillis() - t0
                             val note = "🔊 AI (${elapsed}ms) '${targetDialogue.title}' (${activePack.packName})"
                             recordMonitorLog(source, sender, cleanMsg, note)
                             return@withContext ReactionOutcome(
                                 actionTaken = note,
-                                understoodMeaning = aiDecision.understoodMeaning,
+                                understoodMeaning = aiUnderstood,
                                 matchedDialogue = targetDialogue,
-                                replyMalayalam = aiDecision.replyMalayalam,
+                                replyMalayalam = aiReplyFallback,
                                 latencyMs = elapsed,
-                                apiStatus = apiStatus
+                                apiStatus = aiStatusLabel
                             )
                         }
                     }
+                }
+            } else if (apiKey.isBlank()) {
+                // Offline situational matcher when no Gemini API key is configured
+                val threshold = settings.matchThreshold.coerceAtLeast(EmbeddingMatcherEngine.MIN_SAFE_THRESHOLD)
+                val winner = graph.embeddingMatcher.rankDialogues(
+                    rawQuery = "$sender $cleanMsg",
+                    appPackageHint = appPackageHint,
+                    requirePlayableAudio = true,
+                    overrideDialogues = situationalPlayable,
+                    topK = 1
+                ).firstOrNull()
 
-                    if (aiDecision.replyMalayalam.isNotBlank()) {
-                        val note = "🗣️ (${elapsed}ms) ${aiDecision.replyMalayalam.take(55)}"
-                        recordMonitorLog(source, sender, cleanMsg, note)
-                        graph.audioPlayer.speakNaturalReply(
-                            text = aiDecision.replyMalayalam,
-                            apiKey = apiKey,
-                            ttsClient = graph.geminiTtsClient,
-                            voiceName = activePack.ttsVoice.ifBlank { settings.geminiVoiceName },
-                            ttsStyle = aiDecision.ttsStyle,
-                            preferMalayalam = settings.isMalayalamMode
-                        )
-                        return@withContext ReactionOutcome(
-                            actionTaken = note,
-                            understoodMeaning = aiDecision.understoodMeaning,
-                            matchedDialogue = targetDialogue,
-                            replyMalayalam = aiDecision.replyMalayalam,
-                            latencyMs = elapsed,
-                            apiStatus = apiStatus
-                        )
+                if (winner != null && winner.score >= threshold) {
+                    if (bypassCooldownAndGuards ||
+                        TriggerDeduplicator.shouldAllowAutoTrigger(sourceKey, cleanMsg, winner.entry.id)
+                    ) {
+                        val played = graph.audioPlayer.playEntry(winner.entry)
+                        if (played) {
+                            val elapsed = System.currentTimeMillis() - t0
+                            val note = "🔊 Offline (${elapsed}ms) '${winner.entry.title}'"
+                            recordMonitorLog(source, sender, cleanMsg, note)
+                            return@withContext ReactionOutcome(
+                                actionTaken = note,
+                                understoodMeaning = "Offline situational match (${String.format("%.2f", winner.score)})",
+                                matchedDialogue = winner.entry,
+                                latencyMs = elapsed,
+                                apiStatus = aiStatusLabel
+                            )
+                        }
                     }
-
-                    val note = "No reaction needed"
-                    recordMonitorLog(source, sender, cleanMsg, note)
-                    return@withContext ReactionOutcome(
-                        actionTaken = note,
-                        understoodMeaning = aiDecision.understoodMeaning,
-                        latencyMs = elapsed,
-                        apiStatus = apiStatus
-                    )
-                } else {
-                    val elapsed = System.currentTimeMillis() - t0
-                    recordMonitorLog(source, sender, cleanMsg, "⚠️ Gemini unreachable ($apiStatus) — trying offline")
-                    // Fall through to offline fallback below, preserving apiStatus if offline also misses
                 }
             }
 
             // =========================================================================
-            // OFFLINE FALLBACK (Only when offline or no Gemini API key)
+            // PRIORITY 3: DEFAULT PACK NOTIFICATION TONE FALLBACK (INSTANT LOCAL AUDIO)
             // =========================================================================
-            val threshold = settings.matchThreshold.coerceAtLeast(EmbeddingMatcherEngine.MIN_SAFE_THRESHOLD)
-            val winner = graph.embeddingMatcher.rankDialogues(
-                rawQuery = "$sender $cleanMsg",
-                appPackageHint = appPackageHint,
-                requirePlayableAudio = true,
-                overrideDialogues = playableEntries,
-                topK = 1
-            ).firstOrNull()
-
-            if (winner != null && winner.score >= threshold) {
-                if (bypassCooldownAndGuards ||
-                    TriggerDeduplicator.shouldAllowAutoTrigger(sourceKey, cleanMsg, winner.entry.id)
-                ) {
-                    val played = graph.audioPlayer.playEntry(winner.entry)
-                    if (played) {
+            val fallbackMode = settings.ordinaryMessageFallbackMode
+            if (fallbackMode == UserSettings.FALLBACK_PACK_TONE && defaultToneCandidate != null) {
+                if (bypassCooldownAndGuards || TriggerDeduplicator.shouldAllowDefaultTone(sourceKey, cleanMsg)) {
+                    val playedTone = graph.audioPlayer.playEntry(defaultToneCandidate)
+                    if (playedTone) {
                         val elapsed = System.currentTimeMillis() - t0
-                        val note = "🔊 Offline (${elapsed}ms) '${winner.entry.title}'"
+                        val note = "🔔 Tone (${elapsed}ms) '${defaultToneCandidate.title}' (${defaultToneCandidate.category})"
                         recordMonitorLog(source, sender, cleanMsg, note)
                         return@withContext ReactionOutcome(
                             actionTaken = note,
-                            understoodMeaning = "Offline local match (${String.format("%.2f", winner.score)})",
-                            matchedDialogue = winner.entry,
+                            understoodMeaning = aiUnderstood.ifBlank { "Ordinary message -> Pack Notification Tone" },
+                            matchedDialogue = defaultToneCandidate,
                             latencyMs = elapsed,
-                            apiStatus = if (apiKey.isBlank()) "Offline (No API Key)" else graph.geminiBrainClient.lastDebugStatus.value
+                            apiStatus = if (isTrivialOrdinaryChat) "Instant Tone Fast-Path" else aiStatusLabel
                         )
                     }
+                }
+            }
+
+            // =========================================================================
+            // PRIORITY 4: ORDINARY MESSAGE POLICY (AI TTS vs STAY SILENT)
+            // =========================================================================
+            if (fallbackMode == UserSettings.FALLBACK_SILENT) {
+                val elapsed = System.currentTimeMillis() - t0
+                val note = "Silent (Ordinary message)"
+                recordMonitorLog(source, sender, cleanMsg, note)
+                return@withContext ReactionOutcome(
+                    actionTaken = note,
+                    understoodMeaning = aiUnderstood.ifBlank { "Ordinary message (Stay Silent mode)" },
+                    latencyMs = elapsed,
+                    apiStatus = aiStatusLabel
+                )
+            }
+
+            // Speak AI Malayalam Reply if FALLBACK_AI_TTS is selected, OR if FALLBACK_PACK_TONE has no tone clip in pack
+            if (apiKey.isNotBlank() && aiReplyFallback.isNotBlank()) {
+                if (bypassCooldownAndGuards ||
+                    TriggerDeduplicator.shouldAllowAutoTrigger(sourceKey, cleanMsg, "gemini_tts_$source")
+                ) {
+                    val elapsed = System.currentTimeMillis() - t0
+                    val note = "🗣️ (${elapsed}ms) ${aiReplyFallback.take(55)}"
+                    recordMonitorLog(source, sender, cleanMsg, note)
+                    graph.audioPlayer.speakNaturalReply(
+                        text = aiReplyFallback,
+                        apiKey = apiKey,
+                        ttsClient = graph.geminiTtsClient,
+                        voiceName = activePack.ttsVoice.ifBlank { settings.geminiVoiceName },
+                        ttsStyle = aiTtsStyle,
+                        preferMalayalam = settings.isMalayalamMode
+                    )
+                    return@withContext ReactionOutcome(
+                        actionTaken = note,
+                        understoodMeaning = aiUnderstood,
+                        replyMalayalam = aiReplyFallback,
+                        latencyMs = elapsed,
+                        apiStatus = aiStatusLabel
+                    )
                 }
             }
 
             val elapsed = System.currentTimeMillis() - t0
-            val statusStr = if (apiKey.isBlank()) "Offline (No API Key)" else graph.geminiBrainClient.lastDebugStatus.value
-            val missMsg = "No matching clip ($statusStr)"
+            val missMsg = "No matching clip ($aiStatusLabel)"
             recordMonitorLog(source, sender, cleanMsg, missMsg)
             ReactionOutcome(
                 actionTaken = missMsg,
-                understoodMeaning = "No match found",
+                understoodMeaning = aiUnderstood.ifBlank { "No match found" },
                 latencyMs = elapsed,
-                apiStatus = statusStr
+                apiStatus = aiStatusLabel
             )
         } finally {
-            runCatching {
-                if (wifiLock?.isHeld == true) wifiLock.release()
-            }
-            runCatching {
-                if (wakeLock?.isHeld == true) wakeLock.release()
-            }
+            runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
         }
     }
 
     /**
-     * Tier-1 Exact Literal Phrase Fast-Path (< 200 ms):
-     * ONLY short-circuits when a `specific` dialogue's user-written `whenToPlay` contains an
-     * **exact literal phrase match** (with Unicode-safe strict opposite-polarity protection).
-     * Never guesses on partial keywords — leaves all semantic/cross-lingual reasoning to Gemini!
+     * Handles Battery (`battery_low_20`, `battery_critical_10`, `battery_full_100`), Charger
+     * (`charger_connected`, `charger_disconnected`), and Earphone (`audio_device_connected`) events:
+     *  - Matches active Voice Pack's `category` locally first (< 150 ms).
+     *  - Falls back to Gemini TTS ONLY if no clip is linked AND `aiSpokenDeviceAlertsEnabled` is true.
      */
+    suspend fun handleSystemEvent(
+        eventKey: String,
+        description: String,
+        bypassGuards: Boolean = false
+    ): String? = withContext(Dispatchers.IO) {
+        if (!AppGraph.from(context).prefs.isAssistantEnabledNow) return@withContext null
+
+        val t0 = System.currentTimeMillis()
+        val graph = AppGraph.from(context)
+        val settings = graph.prefs.snapshot()
+
+        if (!bypassGuards && !AudioOutputGuard.canPlayReactionNow(context, settings.headphonesOrBluetoothOnly)) {
+            val skip = "Skipped Device Alert (DND / Silent / Call)"
+            recordMonitorLog("Device", eventKey, description, skip)
+            return@withContext null
+        }
+
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MalayalamAssistant::DeviceEvent")
+                ?.apply { acquire(8_000L) }
+        }.getOrNull()
+
+        try {
+            val activePack = graph.voicePackRepository.getActivePackMeta()
+            val playableEntries = graph.voicePackRepository.activeDialogues.value
+                .filter { graph.voicePackRepository.hasPlayableAudio(it) }
+
+            // 1. Instant local category match (< 150 ms)
+            val matchedClip = findClipByCategoryOrAlias(playableEntries, eventKey)
+            if (matchedClip != null) {
+                val played = graph.audioPlayer.playEntry(matchedClip)
+                if (played) {
+                    val elapsed = System.currentTimeMillis() - t0
+                    val note = "⚡ $eventKey (${elapsed}ms) '${matchedClip.title}' (${activePack.packName})"
+                    recordMonitorLog("Device", eventKey, description, note)
+                    return@withContext note
+                }
+            }
+
+            // 2. Optional AI spoken device alert ONLY when enabled and no clip is linked
+            val apiKey = graph.prefs.getDecryptedGeminiApiKey()
+            if (settings.aiSpokenDeviceAlertsEnabled && apiKey.isNotBlank()) {
+                val ai = graph.geminiBrainClient.analyzeNotificationFast(
+                    apiKey = apiKey,
+                    sender = "Android System",
+                    messageText = "$eventKey: $description",
+                    vaultDialogues = emptyList(),
+                    packPersonaInstruction = activePack.personaInstruction,
+                    sourceLabel = "Device Event"
+                )
+                if (ai != null && ai.replyMalayalam.isNotBlank()) {
+                    val elapsed = System.currentTimeMillis() - t0
+                    val note = "🗣️ $eventKey (${elapsed}ms) ${ai.replyMalayalam.take(50)}"
+                    recordMonitorLog("Device", eventKey, description, note)
+                    graph.audioPlayer.speakNaturalReply(
+                        text = ai.replyMalayalam,
+                        apiKey = apiKey,
+                        ttsClient = graph.geminiTtsClient,
+                        voiceName = activePack.ttsVoice.ifBlank { settings.geminiVoiceName },
+                        ttsStyle = ai.ttsStyle,
+                        preferMalayalam = settings.isMalayalamMode
+                    )
+                    return@withContext note
+                }
+            }
+
+            val noClipMsg = "No '$eventKey' clip in '${activePack.packName}'"
+            recordMonitorLog("Device", eventKey, description, noClipMsg)
+            if (bypassGuards) noClipMsg else null
+        } finally {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+        }
+    }
+
+    /**
+     * Classifies incoming payment notifications, bank SMS, group activity, missed calls, and deliveries
+     * locally in < 5 ms with zero network latency!
+     */
+    private fun classifyInstantEventCategory(
+        sender: String,
+        message: String,
+        appPackageHint: String?,
+        detectedCategoryHint: String?,
+        settings: UserSettings
+    ): FastCategoryDetection? {
+        val combined = "$sender $message".lowercase(Locale.ROOT)
+        val msgLower = message.lowercase(Locale.ROOT)
+        val isPaymentApp = appPackageHint in UPI_PAYMENT_PACKAGES
+        val looksLikeBankOrMoney = isPaymentApp ||
+            combined.contains("₹") ||
+            combined.contains("rs.") ||
+            combined.contains("rs ") ||
+            combined.contains("inr") ||
+            combined.contains("upi") ||
+            combined.contains("a/c") ||
+            combined.contains("acct") ||
+            combined.contains("bank") ||
+            combined.contains("gpay") ||
+            combined.contains("phonepe") ||
+            combined.contains("paytm")
+
+        // 1. UPI & Bank Payment Tones (gpay_received, gpay_paid, money_request)
+        if (settings.upiPaymentTonesEnabled) {
+            // Check money_request FIRST so "requested ₹500" never misclassifies as paid/received
+            if (MONEY_REQUEST_PHRASES.any { msgLower.contains(it) }) {
+                return FastCategoryDetection(
+                    canonicalCategory = "money_request",
+                    semanticCooldownGroup = null,
+                    label = "Money / Collect Request (Kadam)"
+                )
+            }
+
+            if (looksLikeBankOrMoney) {
+                val isReceived = GPAY_RECEIVED_PHRASES.any { msgLower.contains(it) }
+                val isPaid = GPAY_PAID_PHRASES.any { msgLower.contains(it) }
+
+                if (isReceived && !isPaid) {
+                    return FastCategoryDetection(
+                        canonicalCategory = "gpay_received",
+                        semanticCooldownGroup = "money_in",
+                        label = "UPI / Bank Money Received (money_in)"
+                    )
+                }
+                if (isPaid && !isReceived) {
+                    return FastCategoryDetection(
+                        canonicalCategory = "gpay_paid",
+                        semanticCooldownGroup = "money_out",
+                        label = "UPI / Bank Money Paid (money_out)"
+                    )
+                }
+            }
+        }
+
+        // 2. Missed Call & Delivery Alerts
+        if (settings.missedCallDeliveryAlertsEnabled) {
+            if (detectedCategoryHint == "missed_call" ||
+                msgLower.contains("missed call") ||
+                msgLower.contains("മിസ്ഡ് കോൾ")
+            ) {
+                return FastCategoryDetection(
+                    canonicalCategory = "missed_call",
+                    label = "Missed Call Alert"
+                )
+            }
+            if (detectedCategoryHint == "delivery_alert" ||
+                (appPackageHint in DELIVERY_PACKAGES && DELIVERY_PHRASES.any { msgLower.contains(it) })
+            ) {
+                return FastCategoryDetection(
+                    canonicalCategory = "delivery_alert",
+                    label = "Package / Food Delivery Alert"
+                )
+            }
+        }
+
+        // 3. Group Activity (WhatsApp / Telegram)
+        if (detectedCategoryHint == "group_left" ||
+            GROUP_STATUS_PHRASES.any { msgLower.contains(it) }
+        ) {
+            return FastCategoryDetection(
+                canonicalCategory = "group_left",
+                label = "Group Activity / Member Left"
+            )
+        }
+
+        return null
+    }
+
+    private fun findClipByCategoryOrAlias(
+        playableEntries: List<DialogueEntry>,
+        canonicalCategory: String
+    ): DialogueEntry? {
+        return playableEntries.firstOrNull { entry ->
+            SituationCategory.matchesCategoryOrAlias(entry.category, canonicalCategory)
+        }
+    }
+
+    private fun findDefaultPackTone(
+        playableEntries: List<DialogueEntry>,
+        source: String,
+        appPackageHint: String?
+    ): DialogueEntry? {
+        val pkg = appPackageHint.orEmpty().lowercase()
+        val src = source.lowercase()
+        val specificToneCategory = when {
+            pkg.contains("whatsapp") || src.contains("whatsapp") -> "whatsapp_tone"
+            pkg.contains("messaging") || pkg.contains("mms") || src == "sms" || src == "messages" -> "sms_tone"
+            pkg.contains("gm") || src.contains("gmail") || src.contains("mail") -> "email_tone"
+            else -> null
+        }
+
+        if (specificToneCategory != null) {
+            playableEntries.firstOrNull { it.category.equals(specificToneCategory, ignoreCase = true) }
+                ?.let { return it }
+        }
+        return playableEntries.firstOrNull { it.category.equals("message_tone", ignoreCase = true) }
+    }
+
+    private fun isTrivialShortChat(cleanMsg: String): Boolean {
+        val norm = normalizeUnicode(cleanMsg)
+        return norm in TRIVIAL_ORDINARY_CHATS
+    }
+
     private fun findExactLiteralPhraseMatch(
         message: String,
         playableEntries: List<DialogueEntry>
@@ -348,7 +648,6 @@ class IncomingMessageReactor(private val context: Context) {
 
             for (rawSit in entry.situations) {
                 val sit = normalizeUnicode(rawSit)
-                // Must be a meaningful literal phrase (>= 4 chars) and present verbatim in the incoming message
                 if (sit.length >= 4 && normMsg.contains(sit)) {
                     if (sit.length > bestPhraseLen) {
                         bestPhraseLen = sit.length
@@ -360,10 +659,6 @@ class IncomingMessageReactor(private val context: Context) {
         return bestEntry
     }
 
-    /**
-     * Unicode-safe opposite-polarity check (works cleanly with pure Malayalam `\u0D00-\u0D7F` where
-     * ASCII `\b` word boundaries fail around Malayalam viramas/vowel signs).
-     */
     private fun hasOppositePolarityUnicode(msg: String, cand: String): Boolean {
         for ((posTerms, negTerms) in POLARITY_TERM_PAIRS) {
             val msgPos = posTerms.any { msg.contains(it) }
@@ -379,17 +674,89 @@ class IncomingMessageReactor(private val context: Context) {
 
     private fun normalizeUnicode(raw: String): String = raw
         .lowercase(Locale.ROOT)
-        // Keep ALL Unicode letters, combining marks (Malayalam matras/viramas!), numbers, and spaces
         .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
         .replace(Regex("\\s+"), " ")
         .trim()
 
     companion object {
+        val UPI_PAYMENT_PACKAGES = setOf(
+            "com.google.android.apps.nbu.paisa.user",
+            "com.phonepe.app",
+            "net.one97.paytm",
+            "in.org.npci.upiapp",
+            "in.amazon.mShop.android.shopping",
+            "com.dreamplug.androidapp",
+            "money.super.payments"
+        )
+
+        private val DELIVERY_PACKAGES = setOf(
+            "in.swiggy.android",
+            "com.application.zomato",
+            "com.flipkart.android",
+            "in.amazon.mShop.android.shopping"
+        )
+
+        private val GPAY_RECEIVED_PHRASES = listOf(
+            "paid you",
+            "sent you",
+            "received ₹",
+            "received rs",
+            "credited",
+            "deposited",
+            "money received",
+            "പൈസ വന്നു",
+            "ക്രെഡിറ്റ്"
+        )
+
+        private val GPAY_PAID_PHRASES = listOf(
+            "you paid",
+            "paid ₹",
+            "paid rs",
+            "paid to",
+            "debited",
+            "sent ₹",
+            "withdrawn",
+            "spent",
+            "ഡെബിറ്റ്"
+        )
+
+        private val MONEY_REQUEST_PHRASES = listOf(
+            "requested ₹",
+            "requested rs",
+            "requesting money",
+            "collect request",
+            "kadam",
+            "paisa undo",
+            "പൈസ ഉണ്ടോ",
+            "കടം"
+        )
+
+        private val GROUP_STATUS_PHRASES = listOf(
+            "left the group",
+            "removed you",
+            "added you",
+            "changed the group",
+            "deleted this message",
+            "ഗ്രൂപ്പ് വിട്ടു",
+            "പുറത്താക്കി"
+        )
+
+        private val DELIVERY_PHRASES = listOf(
+            "arriving",
+            "out for delivery",
+            "delivered",
+            "at your doorstep"
+        )
+
+        private val TRIVIAL_ORDINARY_CHATS = setOf(
+            "ok", "okay", "k", "kk", "hi", "hii", "hello", "hey", "hmm", "hm", "ha", "aa", "ആ", "ഒകെ", "ഹായ്"
+        )
+
         private val POLARITY_TERM_PAIRS = listOf(
             listOf("pass", "passed", "victory", "winner", "topper", "ജയിച്ചു", "പാസ്", "പാസ്സായി") to
                 listOf("fail", "failed", "supply", "arrear", "പൊട്ടി", "potti", "potty", "തോറ്റു", "thottu", "ഫെയിൽ", "മൂഞ്ചി"),
-            listOf("credit", "credited", "received", "salary", "paisa ayach", "പൈസ അയച്ച", "പൈസ വന്നു", "കിട്ടി", "ക്രെഡിറ്റ്") to
-                listOf("debit", "debited", "spent", "deducted", "withdrawn", "പൈസ പോയി", "ഡെബിറ്റ്"),
+            listOf("credit", "credited", "received", "paid you", "sent you", "salary", "paisa ayach", "പൈസ അയച്ച", "പൈസ വന്നു", "കിട്ടി", "ക്രെഡിറ്റ്") to
+                listOf("debit", "debited", "you paid", "paid to", "spent", "deducted", "withdrawn", "പൈസ പോയി", "ഡെബിറ്റ്"),
             listOf("happy", "congrats", "celebrate", "സന്തോഷം") to
                 listOf("sad", "crying", "sorry", "heartbreak", "സങ്കടം")
         )
@@ -417,6 +784,7 @@ class SmsReactionReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val graph = AppGraph.from(context)
+                if (!graph.prefs.isAssistantEnabledNow) return@launch
                 val settings = graph.prefs.snapshot()
                 if (!settings.smsAutoReactEnabled) return@launch
 

@@ -383,7 +383,7 @@ class VoicePackRepository(
                         safUriString = matchedFile?.let { Uri.fromFile(it).toString() } ?: "",
                         title = resolvedTitle,
                         heardText = d.heardText.ifBlank { d.dialogue },
-                        category = SituationCategory.fromId(d.category).id,
+                        category = SituationCategory.normalizeId(d.category),
                         situations = d.resolvedSituations(),
                         recommendedApps = resolvedApps,
                         scope = resolvedScope,

@@ -30,6 +30,8 @@ import kotlinx.coroutines.launch
  */
 class AssistantKeepAliveService : Service() {
 
+    private var deviceEventMonitor: DeviceEventMonitor? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -47,6 +49,8 @@ class AssistantKeepAliveService : Service() {
                     AppGraph.from(applicationContext).prefs.setBackgroundModeActive(false)
                 }
             }
+            deviceEventMonitor?.stop()
+            deviceEventMonitor = null
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -59,7 +63,17 @@ class AssistantKeepAliveService : Service() {
             0
         }
         ServiceCompat.startForeground(this, NOTIF_ID, notification, fgsType)
+
+        if (deviceEventMonitor == null) {
+            deviceEventMonitor = DeviceEventMonitor(applicationContext).also { it.start() }
+        }
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        deviceEventMonitor?.stop()
+        deviceEventMonitor = null
+        super.onDestroy()
     }
 
     private fun ensureChannel() {

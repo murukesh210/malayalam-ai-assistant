@@ -40,7 +40,40 @@ object TriggerDeduplicator {
     private const val COOLDOWN_MS = 60_000L
     private val lock = Any()
     private val recentFingerprints = LinkedHashMap<String, Long>(64, 0.75f, true)
+    private val semanticGroupTimestamps = HashMap<String, Long>(16)
     private var lastAnyPlaybackEpochMs: Long = 0L
+
+    /**
+     * Cross-Source Semantic Cooldown Guard (default 15 seconds):
+     * Ensures that if Google Pay triggers `money_in` (`gpay_received`) and the Bank SMS arrives
+     * 4 seconds later for the same credit, the duplicate trigger is skipped so the clip plays ONCE!
+     */
+    fun shouldAllowSemanticGroup(semanticGroup: String, windowMs: Long = 15_000L): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val prev = semanticGroupTimestamps[semanticGroup]
+            if (prev != null && now - prev < windowMs) {
+                return false
+            }
+            semanticGroupTimestamps[semanticGroup] = now
+            return true
+        }
+    }
+
+    /** Short anti-burst dedupe for ordinary message notification tones (`whatsapp_tone` / `message_tone`). */
+    fun shouldAllowDefaultTone(sourceKey: String, messageBody: String, minGapMs: Long = 2_500L): Boolean {
+        val now = System.currentTimeMillis()
+        val normalizedHash = messageBody.trim().lowercase().replace(Regex("\\s+"), " ").hashCode()
+        val eventKey = "tone:$sourceKey:$normalizedHash"
+        synchronized(lock) {
+            val prevSame = recentFingerprints[eventKey]
+            if (prevSame != null && now - prevSame < 30_000L) return false
+            if (now - lastAnyPlaybackEpochMs < minGapMs) return false
+            recentFingerprints[eventKey] = now
+            lastAnyPlaybackEpochMs = now
+            return true
+        }
+    }
 
     fun shouldAllowAutoTrigger(sourceKey: String, messageBody: String, dialogueId: String): Boolean {
         val now = System.currentTimeMillis()

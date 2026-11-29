@@ -72,15 +72,24 @@ import com.malayalam.assistant.ui.theme.matteCharcoalGradient
 private val WATCHABLE_APPS = listOf(
     "com.whatsapp" to "WhatsApp",
     "com.whatsapp.w4b" to "WhatsApp Business",
+    "com.google.android.apps.nbu.paisa.user" to "Google Pay (GPay)",
+    "com.phonepe.app" to "PhonePe",
+    "net.one97.paytm" to "Paytm",
+    "in.org.npci.upiapp" to "BHIM UPI",
+    "in.amazon.mShop.android.shopping" to "Amazon / Amazon Pay",
+    "com.dreamplug.androidapp" to "CRED",
+    "money.super.payments" to "Super.Money",
     "com.google.android.apps.messaging" to "Google Messages",
     "com.samsung.android.messaging" to "Samsung Messages",
     "com.android.mms" to "System SMS/MMS",
     "com.google.android.gm" to "Gmail",
     "org.telegram.messenger" to "Telegram",
     "com.instagram.android" to "Instagram",
-    "com.google.android.apps.nbu.paisa.user" to "Google Pay (GPay)",
-    "com.phonepe.app" to "PhonePe",
-    "net.one97.paytm" to "Paytm"
+    "in.swiggy.android" to "Swiggy",
+    "com.application.zomato" to "Zomato",
+    "com.flipkart.android" to "Flipkart",
+    "com.google.android.dialer" to "Phone Dialer",
+    "com.truecaller" to "Truecaller"
 )
 
 @Composable
@@ -98,9 +107,22 @@ fun ModelsAndSettingsTab(
     liveMonitorLogs: List<LiveNotificationLogEntry>,
     diagnosticLogs: List<ApiDiagnosticEvent>,
     whatsappSimStatus: String,
+    deviceAlertTestStatus: String,
     gmailTestResult: String,
     onBack: () -> Unit,
     onRequestBatteryOptimizationExemption: () -> Unit,
+    onSetUpiPaymentTones: (Boolean) -> Unit,
+    onSetOrdinaryMsgFallback: (String) -> Unit,
+    onSetBatteryLowAlert: (Boolean) -> Unit,
+    onSetBatteryLowPct: (Int) -> Unit,
+    onSetBatteryCriticalAlert: (Boolean) -> Unit,
+    onSetBatteryFullAlert: (Boolean) -> Unit,
+    onSetChargerAlerts: (Boolean) -> Unit,
+    onSetEarphonesAlert: (Boolean) -> Unit,
+    onSetMissedDeliveryAlerts: (Boolean) -> Unit,
+    onSetAiSpokenDeviceAlerts: (Boolean) -> Unit,
+    onTestGpayCredit: () -> Unit,
+    onTestBattery20: () -> Unit,
     onSaveGeminiApiKey: (String) -> Unit,
     onTestGeminiApiKey: (String) -> Unit,
     onSelectGeminiVoice: (String) -> Unit,
@@ -475,6 +497,165 @@ fun ModelsAndSettingsTab(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // 2B. PAYMENT, MESSAGE TONE & DEVICE ALERTS ENGINE
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(GeminiSurface)
+                        .border(1.dp, GeminiMint.copy(alpha = 0.4f), RoundedCornerShape(18.dp))
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        text = "Payment, Message & Device Alerts",
+                        color = GeminiMint,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Instant < 150 ms Voice Pack clips for GPay/UPI, ordinary message tones, battery & charger.",
+                        color = GeminiTextSecondary,
+                        fontSize = 11.sp
+                    )
+
+                    SettingToggleRow(
+                        title = "Google Pay / UPI Payment Tones",
+                        subtitle = "GPay, PhonePe, Paytm, BHIM, Amazon Pay, CRED, Super.Money + 15s SMS dedupe",
+                        checked = settings.upiPaymentTonesEnabled,
+                        onCheckedChange = onSetUpiPaymentTones
+                    )
+
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Fallback for Ordinary Messages:",
+                        color = GeminiTextPrimary,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            UserSettings.FALLBACK_PACK_TONE to "Play Pack Message Tone",
+                            UserSettings.FALLBACK_AI_TTS to "Speak AI Malayalam Reply (TTS)",
+                            UserSettings.FALLBACK_SILENT to "Stay Silent"
+                        ).forEach { (modeKey, modeLabel) ->
+                            FilterChip(
+                                selected = settings.ordinaryMessageFallbackMode == modeKey,
+                                onClick = { onSetOrdinaryMsgFallback(modeKey) },
+                                label = { Text(modeLabel, fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                            )
+                        }
+                    }
+
+                    SettingToggleRow(
+                        title = "Battery Low Alert (< ${settings.batteryLowThresholdPct}%)",
+                        subtitle = "Edge-triggered once when discharging below threshold",
+                        checked = settings.batteryLowAlertEnabled,
+                        onCheckedChange = onSetBatteryLowAlert
+                    )
+                    if (settings.batteryLowAlertEnabled) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Low Threshold:", color = GeminiTextSecondary, fontSize = 12.sp)
+                            listOf(15, 20, 25).forEach { pct ->
+                                FilterChip(
+                                    selected = settings.batteryLowThresholdPct == pct,
+                                    onClick = { onSetBatteryLowPct(pct) },
+                                    label = { Text("$pct%", fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
+                    SettingToggleRow(
+                        title = "Battery Critical (< 10%)",
+                        subtitle = "Fires once when battery drops to 10% or below",
+                        checked = settings.batteryCriticalAlertEnabled,
+                        onCheckedChange = onSetBatteryCriticalAlert
+                    )
+
+                    SettingToggleRow(
+                        title = "Battery Full (100%)",
+                        subtitle = "Fires once when charging reaches 100%",
+                        checked = settings.batteryFullAlertEnabled,
+                        onCheckedChange = onSetBatteryFullAlert
+                    )
+
+                    SettingToggleRow(
+                        title = "Charger Plugged / Unplugged",
+                        subtitle = "Plays charger_connected / charger_disconnected clips (5s debounce)",
+                        checked = settings.chargerAlertsEnabled,
+                        onCheckedChange = onSetChargerAlerts
+                    )
+
+                    SettingToggleRow(
+                        title = "Earphones / Bluetooth Connected",
+                        subtitle = "Optional welcome clip when wired or Bluetooth audio connects",
+                        checked = settings.earphonesAlertEnabled,
+                        onCheckedChange = onSetEarphonesAlert
+                    )
+
+                    SettingToggleRow(
+                        title = "Missed Call & Delivery Alerts",
+                        subtitle = "Dialer, Truecaller, Swiggy, Zomato, Flipkart & Amazon deliveries",
+                        checked = settings.missedCallDeliveryAlertsEnabled,
+                        onCheckedChange = onSetMissedDeliveryAlerts
+                    )
+
+                    SettingToggleRow(
+                        title = "Speak AI Device Alerts if No Clip",
+                        subtitle = "Use Gemini voice when active pack has no clip for a battery/charger event",
+                        checked = settings.aiSpokenDeviceAlertsEnabled,
+                        onCheckedChange = onSetAiSpokenDeviceAlerts
+                    )
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onTestGpayCredit,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = GeminiMint)
+                        ) {
+                            Text(
+                                text = "Test GPay Credit",
+                                color = Color(0xFF062115),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onTestBattery20,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "Test Battery 20%",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    if (deviceAlertTestStatus.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = deviceAlertTestStatus,
+                            color = GeminiMint,
+                            fontSize = 12.sp
+                        )
                     }
                 }
             }

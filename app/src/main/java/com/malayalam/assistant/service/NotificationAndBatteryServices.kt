@@ -14,8 +14,6 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import com.malayalam.assistant.AppGraph
-import com.malayalam.assistant.ai.EmbeddingMatcherEngine
-import com.malayalam.assistant.audio.TriggerDeduplicator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,7 +23,7 @@ import kotlinx.coroutines.launch
 object AudioOutputGuard {
 
     private val OTP_REGEX = Regex("\\b(otp|verification code|cvv|one[- ]?time password|security code|passcode|auth code)\\b", RegexOption.IGNORE_CASE)
-    private val BANK_TXN_REGEX = Regex("\\b(credited|debited|received rs|paid rs|withdrawn|deposited|upi credit|upi debit|spent|salary credited|paisa ayach|sent you)\\b", RegexOption.IGNORE_CASE)
+    private val BANK_TXN_REGEX = Regex("(credited|debited|received ₹|received rs|paid ₹|paid rs|paid you|you paid|withdrawn|deposited|upi credit|upi debit|spent|salary credited|paisa ayach|sent you)", RegexOption.IGNORE_CASE)
 
     fun isLikelyOtp(text: String): Boolean {
         if (BANK_TXN_REGEX.containsMatchIn(text)) return false
@@ -84,11 +82,8 @@ object AudioOutputGuard {
 }
 
 /**
- * Background `NotificationListenerService` for WhatsApp, Messages, Gmail, GPay, PhonePe, Paytm,
- * Telegram, and Instagram:
- *  - Properly extracts latest message + sender from `NotificationCompat.MessagingStyle` (`EXTRA_MESSAGES`),
- *    falling back cleanly to `EXTRA_BIG_TEXT` and `EXTRA_TEXT`.
- *  - Ignores `FLAG_GROUP_SUMMARY` duplicates and ongoing notifications.
+ * Background `NotificationListenerService` for UPI Payments (GPay, PhonePe, Paytm, BHIM, Amazon Pay, CRED, Super.Money),
+ * WhatsApp/Telegram (including Group Activity), Messages, Gmail, Missed Calls, and Swiggy/Zomato/Flipkart/Amazon Deliveries.
  */
 class DialogueNotificationListenerService : NotificationListenerService() {
 
@@ -107,28 +102,65 @@ class DialogueNotificationListenerService : NotificationListenerService() {
         if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val (sender, body) = extractMessagingOrStandardText(notification)
-        // Preserve full UTF-8 Malayalam Unicode (\u0D00-\u0D7F) without ASCII word-boundary stripping
+        // Preserve full UTF-8 Malayalam Unicode (\u0D00-\u0D7F) + ₹ symbol without ASCII stripping
         val cleanBody = body.trim()
         if (cleanBody.isBlank()) return
 
         val notifKey = sbn.key ?: pkg
         val appLabel = friendlyAppLabel(pkg)
+        val categoryHint = detectNotificationCategoryHint(pkg, notification, sender, cleanBody)
 
         serviceScope.launch {
             val graph = AppGraph.from(applicationContext)
+            if (!graph.prefs.isAssistantEnabledNow) return@launch
             val settings = graph.prefs.snapshot()
             if (pkg == "com.google.android.gm" && settings.gmailWatcherEnabled) return@launch
             if (pkg in SMS_APP_PACKAGES && settings.smsAutoReactEnabled) return@launch
-            if (pkg !in settings.watchedPackages) return@launch
+
+            val isMissedCallNotif = categoryHint == "missed_call"
+            if (!isMissedCallNotif && pkg !in settings.watchedPackages) return@launch
 
             graph.incomingMessageReactor.reactToIncoming(
                 source = appLabel,
                 sourceKey = notifKey,
                 sender = sender.ifBlank { appLabel },
                 messageText = cleanBody,
-                appPackageHint = pkg
+                appPackageHint = pkg,
+                detectedCategoryHint = categoryHint
             )
         }
+    }
+
+    private fun detectNotificationCategoryHint(
+        pkg: String,
+        notification: Notification,
+        sender: String,
+        body: String
+    ): String? {
+        val combinedLower = "$sender $body".lowercase()
+
+        // 1. Missed Call (Android Dialer / Truecaller / Notification.CATEGORY_MISSED_CALL)
+        if (notification.category == Notification.CATEGORY_MISSED_CALL ||
+            (pkg in DIALER_PACKAGES && (combinedLower.contains("missed call") || combinedLower.contains("മിസ്ഡ് കോൾ"))) ||
+            combinedLower.contains("missed voice call") ||
+            combinedLower.contains("മിസ്ഡ് കോൾ")
+        ) {
+            return "missed_call"
+        }
+
+        // 2. Delivery Alerts (Swiggy, Zomato, Flipkart, Amazon)
+        if (pkg in DELIVERY_PACKAGES) {
+            val isDeliveryPhrase = DELIVERY_PHRASES.any { combinedLower.contains(it) }
+            if (isDeliveryPhrase) return "delivery_alert"
+        }
+
+        // 3. WhatsApp / Telegram Group Activity
+        if (pkg in GROUP_CHAT_PACKAGES) {
+            val isGroupStatus = GROUP_ACTIVITY_PHRASES.any { combinedLower.contains(it) }
+            if (isGroupStatus) return "group_left"
+        }
+
+        return null
     }
 
     private fun extractMessagingOrStandardText(notification: Notification): Pair<String, String> {
@@ -137,12 +169,14 @@ class DialogueNotificationListenerService : NotificationListenerService() {
             val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification)
             val latest = style?.messages?.lastOrNull()
             if (latest != null && !latest.text.isNullOrBlank()) {
-                val senderName = latest.person?.name?.toString()?.trim().orEmpty()
+                val senderName = latest.person?.name?.toString()?.trim()
+                    ?: style.conversationTitle?.toString()?.trim()
+                    .orEmpty()
                 return senderName to latest.text.toString().trim()
             }
         }
 
-        // 2. Fallback: raw EXTRA_MESSAGES Parcelable[] bundle (some OEM WhatsApp builds)
+        // 2. Fallback: raw EXTRA_MESSAGES Parcelable[] bundle
         val extras = notification.extras ?: return "" to ""
         runCatching {
             @Suppress("DEPRECATION")
@@ -155,11 +189,12 @@ class DialogueNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        // 3. Standard EXTRA_TITLE + EXTRA_BIG_TEXT / EXTRA_TEXT
+        // 3. Standard EXTRA_TITLE + EXTRA_BIG_TEXT / EXTRA_TEXT / EXTRA_SUB_TEXT (preserves group status alerts!)
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty().trim()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty().trim()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty().trim()
-        val resolvedBody = bigText.ifBlank { text }.ifBlank { title }
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty().trim()
+        val resolvedBody = bigText.ifBlank { text }.ifBlank { subText }.ifBlank { title }
         return title to resolvedBody
     }
 
@@ -172,6 +207,15 @@ class DialogueNotificationListenerService : NotificationListenerService() {
         "com.google.android.apps.nbu.paisa.user" -> "GPay"
         "com.phonepe.app" -> "PhonePe"
         "net.one97.paytm" -> "Paytm"
+        "in.org.npci.upiapp" -> "BHIM"
+        "in.amazon.mShop.android.shopping" -> "Amazon Pay"
+        "com.dreamplug.androidapp" -> "CRED"
+        "money.super.payments" -> "Super.Money"
+        "in.swiggy.android" -> "Swiggy"
+        "com.application.zomato" -> "Zomato"
+        "com.flipkart.android" -> "Flipkart"
+        "com.google.android.dialer", "com.android.server.telecom", "com.samsung.android.incallui" -> "Phone"
+        "com.truecaller" -> "Truecaller"
         else -> pkg.substringAfterLast('.')
     }
 
@@ -186,6 +230,46 @@ class DialogueNotificationListenerService : NotificationListenerService() {
             "com.android.mms",
             "com.samsung.android.messaging"
         )
+
+        private val DIALER_PACKAGES = setOf(
+            "com.google.android.dialer",
+            "com.android.server.telecom",
+            "com.samsung.android.incallui",
+            "com.truecaller"
+        )
+
+        private val DELIVERY_PACKAGES = setOf(
+            "in.swiggy.android",
+            "com.application.zomato",
+            "com.flipkart.android",
+            "in.amazon.mShop.android.shopping"
+        )
+
+        private val GROUP_CHAT_PACKAGES = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "org.telegram.messenger"
+        )
+
+        private val DELIVERY_PHRASES = listOf(
+            "arriving",
+            "out for delivery",
+            "delivered",
+            "at your doorstep",
+            "order is on the way"
+        )
+
+        private val GROUP_ACTIVITY_PHRASES = listOf(
+            "left the group",
+            " left",
+            "removed ",
+            "removed you",
+            "added you",
+            "changed the group",
+            "deleted this message",
+            "ഗ്രൂപ്പ് വിട്ടു",
+            "പുറത്താക്കി"
+        )
     }
 }
 
@@ -198,26 +282,11 @@ class BatteryLowReceiver : BroadcastReceiver() {
             try {
                 val graph = AppGraph.from(context)
                 val settings = graph.prefs.snapshot()
-                if (!settings.lowBatteryReactionEnabled) return@launch
-                if (!AudioOutputGuard.canPlayReactionNow(context, settings.headphonesOrBluetoothOnly)) {
-                    return@launch
-                }
-                val match = graph.embeddingMatcher.rankDialogues(
-                    rawQuery = "battery low 15% connect charger phone dying low_battery",
-                    requirePlayableAudio = true,
-                    topK = 1
-                ).firstOrNull() ?: return@launch
-
-                val threshold = settings.matchThreshold.coerceAtLeast(EmbeddingMatcherEngine.MIN_SAFE_THRESHOLD)
-                if (match.score >= threshold &&
-                    TriggerDeduplicator.shouldAllowAutoTrigger(
-                        sourceKey = "system_battery_low",
-                        messageBody = "battery_low_broadcast",
-                        dialogueId = match.entry.id
-                    )
-                ) {
-                    graph.audioPlayer.playEntry(match.entry)
-                }
+                if (!settings.lowBatteryReactionEnabled && !settings.batteryLowAlertEnabled) return@launch
+                graph.incomingMessageReactor.handleSystemEvent(
+                    eventKey = "battery_low_20",
+                    description = "System battery low warning"
+                )
             } finally {
                 pendingResult.finish()
             }

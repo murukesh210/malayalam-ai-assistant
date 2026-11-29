@@ -9,6 +9,9 @@
 
     <!-- Battery optimization exemption for zero-lag instant background reactions -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
 
     <!-- Live Voice Input (AudioRecord VAD + SpeechRecognizer fallback) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />

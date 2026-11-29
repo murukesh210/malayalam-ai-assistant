@@ -155,6 +155,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _whatsappSimStatus = MutableStateFlow("")
     val whatsappSimStatus: StateFlow<String> = _whatsappSimStatus.asStateFlow()
 
+    private val _deviceAlertTestStatus = MutableStateFlow("")
+    val deviceAlertTestStatus: StateFlow<String> = _deviceAlertTestStatus.asStateFlow()
+
     private val _editorDraft = MutableStateFlow<DialogueEditorDraft?>(null)
     val editorDraft: StateFlow<DialogueEditorDraft?> = _editorDraft.asStateFlow()
 
@@ -1098,6 +1101,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setHfToken(token: String) {
         viewModelScope.launch { graph.prefs.setHfToken(token) }
+    }
+
+    // --- Payment, Message Tone & Device Alert Preferences + 1-Tap Tests ---
+
+    fun setUpiPaymentTonesEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setUpiPaymentTonesEnabled(enabled) }
+    }
+
+    fun setOrdinaryMessageFallbackMode(mode: String) {
+        viewModelScope.launch { graph.prefs.setOrdinaryMessageFallbackMode(mode) }
+    }
+
+    fun setBatteryLowAlertEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setBatteryLowAlertEnabled(enabled) }
+    }
+
+    fun setBatteryLowThresholdPct(pct: Int) {
+        viewModelScope.launch { graph.prefs.setBatteryLowThresholdPct(pct) }
+    }
+
+    fun setBatteryCriticalAlertEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setBatteryCriticalAlertEnabled(enabled) }
+    }
+
+    fun setBatteryFullAlertEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setBatteryFullAlertEnabled(enabled) }
+    }
+
+    fun setChargerAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setChargerAlertsEnabled(enabled) }
+    }
+
+    fun setEarphonesAlertEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setEarphonesAlertEnabled(enabled) }
+    }
+
+    fun setMissedCallDeliveryAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setMissedCallDeliveryAlertsEnabled(enabled) }
+    }
+
+    fun setAiSpokenDeviceAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { graph.prefs.setAiSpokenDeviceAlertsEnabled(enabled) }
+    }
+
+    fun testGpayCreditTone() {
+        if (!graph.prefs.isAssistantEnabledNow) {
+            _deviceAlertTestStatus.value = "⏸ Assistant is OFF — tap ON on the Home screen first."
+            return
+        }
+        viewModelScope.launch {
+            _deviceAlertTestStatus.value = "Testing GPay ₹500 credit..."
+            val note = graph.incomingMessageReactor.reactToIncoming(
+                source = "GPay (Test)",
+                sourceKey = "test_gpay_${System.currentTimeMillis()}",
+                sender = "Google Pay",
+                messageText = "Rahul paid you ₹500",
+                appPackageHint = "com.google.android.apps.nbu.paisa.user",
+                bypassCooldownAndGuards = true
+            )
+            _deviceAlertTestStatus.value = note ?: "No 'gpay_received' clip linked in active pack yet."
+        }
+    }
+
+    fun testBattery20Alert() {
+        if (!graph.prefs.isAssistantEnabledNow) {
+            _deviceAlertTestStatus.value = "⏸ Assistant is OFF — tap ON on the Home screen first."
+            return
+        }
+        viewModelScope.launch {
+            _deviceAlertTestStatus.value = "Testing Battery < 20% alert..."
+            val note = graph.incomingMessageReactor.handleSystemEvent(
+                eventKey = "battery_low_20",
+                description = "Battery low at 19% (Test)",
+                bypassGuards = true
+            )
+            _deviceAlertTestStatus.value = note ?: "No 'battery_low_20' clip linked in active pack yet."
+        }
     }
 
     override fun onCleared() {
